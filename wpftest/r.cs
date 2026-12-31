@@ -1,0 +1,3 @@
+using System; using Microsoft.Win32; using System.Security.Cryptography;
+class R { static void Main(){ foreach (var v in new[]{RegistryView.Registry64,RegistryView.Registry32}) using(var b=RegistryKey.OpenBaseKey(RegistryHive.LocalMachine,v)) using(var k=b.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0")) Console.WriteLine(v+" key="+(k!=null)+" value="+(k!=null&&k.GetValue("ProcessorNameString")!=null));
+ try { var x=ProtectedData.Protect(new byte[]{1,2,3},null,DataProtectionScope.CurrentUser); Console.WriteLine("DPAPI ok="+(ProtectedData.Unprotect(x,null,DataProtectionScope.CurrentUser).Length==3)); } catch(Exception e){ Console.WriteLine("DPAPI FAIL "+e.Message);} } }

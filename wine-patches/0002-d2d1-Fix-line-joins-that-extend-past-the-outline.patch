@@ -1,0 +1,81 @@
+From fe4579084b414072bdfb22902a1f49760d3bf914 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 13:49:31 -0500
+Subject: [PATCH 2/3] d2d1: Fix line joins that extend past the outline.
+
+Don't add a join where the line goes straight on; it stuck out by 25 units
+when the next segment was shorter. Limit sharp miters to the default miter
+limit.
+
+---
+ dlls/d2d1/device.c   |  2 ++
+ dlls/d2d1/geometry.c | 33 ++++++++++++++++++++++++---------
+ 2 files changed, 26 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index b305609dce1..32e98ec934f 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -3838,6 +3838,8 @@ static const char shape_vs_code_outline[] =
+     "     *         = (q̂ₚᵣₑᵥ⊥ · q̂ₙₑₓₜ) / (1 + (q̂ₚᵣₑᵥ · q̂ₙₑₓₜ)) */\n"
+     "    v_p = float2(-q_prev.y, q_prev.x);\n"
+     "    l = -dot(v_p, q_next) / (1.0f + dot(q_prev, q_next));\n"
++    "    /* The default miter limit. */\n"
++    "    l = clamp(l, -10.0f, 10.0f);\n"
+     "    q_i = l * q_prev + v_p;\n"
+     "\n"
+     "    o.b = float4(0.0, 0.0, 0.0, 0.0);\n"
+diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
+index 784343ea6f9..fb98f69a666 100644
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -2938,7 +2938,15 @@ static BOOL d2d_geometry_outline_add_join(struct d2d_geometry *geometry,
+     struct d2d_outline_vertex *v;
+     struct d2d_face *f;
+     size_t base_idx;
+-    float ccw;
++    float ccw, dot;
++
++    ccw = d2d_point_ccw(&origin, prev, next);
++    dot = prev->x * next->x + prev->y * next->y;
++
++    /* The line goes straight on, or one of the segments is empty. The
++     * segments already meet, there is nothing to fill. */
++    if (ccw == 0.0f && dot <= 0.0f)
++        return TRUE;
+ 
+     if (!d2d_array_reserve((void **)&geometry->outline.vertices, &geometry->outline.vertices_size,
+             geometry->outline.vertex_count + 4, sizeof(*geometry->outline.vertices)))
+@@ -2957,15 +2965,22 @@ static BOOL d2d_geometry_outline_add_join(struct d2d_geometry *geometry,
+     }
+     f = &geometry->outline.faces[geometry->outline.face_count];
+ 
+-    ccw = d2d_point_ccw(&origin, prev, next);
+-    if (ccw == 0.0f)
++    /* The line turns back on itself, or nearly so: the miter would be longer
++     * than the default miter limit of 10. Extend the stroke up to that limit
++     * instead; the vertex shader clamps the length for the last two vertices,
++     * since it depends on the stroke width. */
++    if (dot > 0.98f)
+     {
+-        d2d_outline_vertex_set(&v[0], p0->x, p0->y, -prev->x, -prev->y, -prev->x, -prev->y);
+-        d2d_outline_vertex_set(&v[1], p0->x, p0->y,  prev->x,  prev->y,  prev->x,  prev->y);
+-        d2d_outline_vertex_set(&v[2], p0->x + 25.0f * -prev->x, p0->y + 25.0f * -prev->y,
+-                 prev->x,  prev->y,  prev->x,  prev->y);
+-        d2d_outline_vertex_set(&v[3], p0->x + 25.0f * -prev->x, p0->y + 25.0f * -prev->y,
+-                -prev->x, -prev->y, -prev->x, -prev->y);
++        D2D1_POINT_2F d = {-prev->x, -prev->y}, e0, e1;
++
++        /* Slightly off the exact opposite direction, to select the sign. */
++        d2d_point_set(&e0, d.x + 1.0e-3f * d.y, d.y - 1.0e-3f * d.x);
++        d2d_point_set(&e1, -d.x + 1.0e-3f * d.y, -d.y - 1.0e-3f * d.x);
++
++        d2d_outline_vertex_set(&v[0], p0->x, p0->y,  d.x,  d.y,  d.x,  d.y);
++        d2d_outline_vertex_set(&v[1], p0->x, p0->y, -d.x, -d.y, -d.x, -d.y);
++        d2d_outline_vertex_set(&v[2], p0->x, p0->y, -d.x, -d.y, e0.x, e0.y);
++        d2d_outline_vertex_set(&v[3], p0->x, p0->y,  d.x,  d.y, e1.x, e1.y);
+     }
+     else if (ccw < 0.0f)
+     {
+-- 
+2.39.5 (Apple Git-154)
+

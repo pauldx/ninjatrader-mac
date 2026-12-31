@@ -1,0 +1,4 @@
+#!/bin/bash
+# Runs the bundled Wine with the right library path and Windows folder.
+. "$(dirname "${BASH_SOURCE[0]}")/env.sh"
+exec "$ROOT/wine/bin/wine" "$@"

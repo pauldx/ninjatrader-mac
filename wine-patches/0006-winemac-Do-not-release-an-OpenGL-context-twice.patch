@@ -1,0 +1,51 @@
+Date: Wed, 30 Dec 2026 16:19:30 -0500
+Subject: [PATCH] winemac: Do not release an OpenGL context twice.
+
+-[NSOpenGLContext dealloc] calls -clearDrawable, which queued a main thread
+block holding the object being freed. Releasing that block crashed.
+
+---
+ dlls/winemac.drv/cocoa_opengl.h |  1 +
+ dlls/winemac.drv/cocoa_opengl.m | 10 ++++++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/dlls/winemac.drv/cocoa_opengl.h b/dlls/winemac.drv/cocoa_opengl.h
+index c90d814931d..0bef34d3ffb 100644
+--- a/dlls/winemac.drv/cocoa_opengl.h
++++ b/dlls/winemac.drv/cocoa_opengl.h
+@@ -28,6 +28,7 @@ @interface WineOpenGLContext : NSOpenGLContext
+     BOOL needsReattach;
+ 
+     GLint backing_size[2];
++    BOOL deallocating;
+ }
+ 
+ @property BOOL needsUpdate;
+diff --git a/dlls/winemac.drv/cocoa_opengl.m b/dlls/winemac.drv/cocoa_opengl.m
+index c15aefe85f1..ffcbf8d4538 100644
+--- a/dlls/winemac.drv/cocoa_opengl.m
++++ b/dlls/winemac.drv/cocoa_opengl.m
+@@ -47,6 +47,7 @@ - (void) dealloc
+     {
+         [[self view] release];
+         [latentView release];
++        deallocating = TRUE;
+         [super dealloc];
+     }
+ 
+@@ -149,6 +150,15 @@ - (void) setView:(NSView*)newView
+     - (void) clearDrawable
+     {
+         NSView* oldView = [self view];
++
++        /* -[NSOpenGLContext dealloc] calls this method.  Don't let a block that
++           is released on the main thread capture an object that's going away. */
++        if (deallocating)
++        {
++            [super clearDrawable];
++            return;
++        }
++
+         if ([NSThread isMainThread])
+             [super clearDrawable];
+         else OnMainThread(^{

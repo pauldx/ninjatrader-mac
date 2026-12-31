@@ -1,0 +1,31 @@
+# Only listed things are tracked. The Windows folders (prefix*) hold NinjaTrader, logins and
+# Microsoft files: never add them.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/AGENTS.md
+!/setup.sh
+!/dist/
+!/docs/
+!/scripts/
+/scripts/install.sh
+!/wine-patches/
+!/wpftest/
+/wpftest/*
+!/wpftest/*.c
+!/wpftest/*.cpp
+!/wpftest/*.cs
+!/wpftest/*.js
+!/wpftest/*.swift
+!/wpftest/*.vert
+!/wpftest/*.frag
+!/wstest/
+/wstest/*
+!/wstest/*.c
+!/wstest/*.cs
+!/wstest/*.js
+*.log
+.DS_Store
+/wpftest/ca.js
+/wpftest/win.swift

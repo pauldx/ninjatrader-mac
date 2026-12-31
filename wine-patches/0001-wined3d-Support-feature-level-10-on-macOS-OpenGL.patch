@@ -1,0 +1,117 @@
+From e0637471f5b4cdc9e34dd32198098d993a71f9e5 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 13:49:31 -0500
+Subject: [PATCH 1/3] wined3d: Support feature level 10 on macOS OpenGL.
+
+Don't require ARB_polygon_offset_clamp and EXT_shader_integer_mix, which
+macOS lacks; select integers arithmetically without the latter. Keep the
+buffer behind the dummy buffer texture, since deleting it breaks shaders
+that reference a buffer texture on macOS.
+
+---
+ dlls/wined3d/adapter_gl.c  |  1 -
+ dlls/wined3d/device.c      |  4 +++-
+ dlls/wined3d/glsl_shader.c | 33 +++++++++++++++++++++++++++++++--
+ 3 files changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/wined3d/adapter_gl.c b/dlls/wined3d/adapter_gl.c
+index 16e501c29a9..6f8b0cda6a0 100644
+--- a/dlls/wined3d/adapter_gl.c
++++ b/dlls/wined3d/adapter_gl.c
+@@ -1250,7 +1250,6 @@ static enum wined3d_feature_level feature_level_from_caps(const struct wined3d_g
+     shader_model = min(shader_model, max(shader_caps->ds_version, 4));
+ 
+     if (gl_info->supported[WINED3D_GL_VERSION_3_2]
+-            && gl_info->supported[ARB_POLYGON_OFFSET_CLAMP]
+             && gl_info->supported[ARB_SAMPLER_OBJECTS])
+     {
+         if (shader_model >= 5
+diff --git a/dlls/wined3d/device.c b/dlls/wined3d/device.c
+index aa1b579973d..406853d6ee5 100644
+--- a/dlls/wined3d/device.c
++++ b/dlls/wined3d/device.c
+@@ -667,7 +667,9 @@ static void wined3d_device_gl_create_dummy_textures(struct wined3d_device_gl *de
+         TRACE("Dummy buffer texture given name %u.\n", textures->tex_buffer);
+         gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_BUFFER, textures->tex_buffer);
+         GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA8, buffer));
+-        GL_EXTCALL(glDeleteBuffers(1, &buffer));
++        /* Keep the buffer. On macOS, deleting it here breaks any shader that
++         * references a buffer texture, even if the lookup is never executed.
++         * It is released along with the GL context. */
+     }
+ 
+     if (gl_info->supported[ARB_TEXTURE_MULTISAMPLE])
+diff --git a/dlls/wined3d/glsl_shader.c b/dlls/wined3d/glsl_shader.c
+index bcfed6beae9..b30f5fdeae5 100644
+--- a/dlls/wined3d/glsl_shader.c
++++ b/dlls/wined3d/glsl_shader.c
+@@ -4517,6 +4517,7 @@ static void shader_glsl_cast(const struct wined3d_shader_instruction *ins,
+ 
+ static void shader_glsl_to_int(const struct wined3d_shader_instruction *ins)
+ {
++    const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+     struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+     struct glsl_src_param src_param;
+     unsigned int mask_size;
+@@ -4526,6 +4527,20 @@ static void shader_glsl_to_int(const struct wined3d_shader_instruction *ins)
+     mask_size = shader_glsl_get_write_mask_size(write_mask);
+     shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src_param);
+ 
++    if (!priv->gl_info->supported[EXT_SHADER_INTEGER_MIX])
++    {
++        /* Select with integer arithmetic. Both comparisons are false for NaN, giving 0. */
++        if (mask_size > 1)
++            shader_addline(buffer, "ivec%u(max(%s, vec%u(-2147483648.0))) * ivec%u(lessThan(%s, vec%u(2147483648.0)))"
++                    " + ivec%u(0x7fffffff) * ivec%u(greaterThanEqual(%s, vec%u(2147483648.0))));\n",
++                    mask_size, src_param.param_str, mask_size, mask_size, src_param.param_str, mask_size,
++                    mask_size, mask_size, src_param.param_str, mask_size);
++        else
++            shader_addline(buffer, "int(max(%s, -2147483648.0)) * int(%s < 2147483648.0) + 0x7fffffff * int(%s >= 2147483648.0));\n",
++                    src_param.param_str, src_param.param_str, src_param.param_str);
++        return;
++    }
++
+     if (mask_size > 1)
+         shader_addline(buffer, "mix(mix(ivec%u(max(%s, vec%u(-2147483648.0))), ivec%u(0x7fffffff), greaterThanEqual(%s, vec%u(2147483648.0))), ivec%u(0), isnan(%s)));\n",
+                 mask_size, src_param.param_str, mask_size, mask_size, src_param.param_str, mask_size, mask_size, src_param.param_str);
+@@ -4536,6 +4551,7 @@ static void shader_glsl_to_int(const struct wined3d_shader_instruction *ins)
+ 
+ static void shader_glsl_to_uint(const struct wined3d_shader_instruction *ins)
+ {
++    const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+     struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+     struct glsl_src_param src_param;
+     unsigned int mask_size;
+@@ -4545,6 +4561,20 @@ static void shader_glsl_to_uint(const struct wined3d_shader_instruction *ins)
+     mask_size = shader_glsl_get_write_mask_size(write_mask);
+     shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src_param);
+ 
++    if (!priv->gl_info->supported[EXT_SHADER_INTEGER_MIX])
++    {
++        /* Select with integer arithmetic. Both comparisons are false for NaN, giving 0. */
++        if (mask_size > 1)
++            shader_addline(buffer, "uvec%u(max(%s, vec%u(0.0))) * uvec%u(lessThan(%s, vec%u(4294967296.0)))"
++                    " + uvec%u(0xffffffffu) * uvec%u(greaterThanEqual(%s, vec%u(4294967296.0))));\n",
++                    mask_size, src_param.param_str, mask_size, mask_size, src_param.param_str, mask_size,
++                    mask_size, mask_size, src_param.param_str, mask_size);
++        else
++            shader_addline(buffer, "uint(max(%s, 0.0)) * uint(%s < 4294967296.0) + 0xffffffffu * uint(%s >= 4294967296.0));\n",
++                    src_param.param_str, src_param.param_str, src_param.param_str);
++        return;
++    }
++
+     if (mask_size > 1)
+         shader_addline(buffer, "mix(uvec%u(max(%s, vec%u(0.0))), uvec%u(0xffffffffu), greaterThanEqual(%s, vec%u(4294967296.0))));\n",
+                 mask_size, src_param.param_str, mask_size, mask_size, src_param.param_str, mask_size);
+@@ -11332,8 +11362,7 @@ static unsigned int shader_glsl_get_shader_model(const struct wined3d_gl_info *g
+ {
+     BOOL shader_model_4 = gl_info->glsl_version >= MAKEDWORD_VERSION(1, 50)
+             && gl_info->supported[ARB_SHADER_BIT_ENCODING]
+-            && gl_info->supported[ARB_TEXTURE_SWIZZLE]
+-            && gl_info->supported[EXT_SHADER_INTEGER_MIX];
++            && gl_info->supported[ARB_TEXTURE_SWIZZLE];
+ 
+     if (shader_model_4
+             && gl_info->supported[ARB_COMPUTE_SHADER]
+-- 
+2.39.5 (Apple Git-154)
+

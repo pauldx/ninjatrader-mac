@@ -1,0 +1,14 @@
+#!/bin/bash
+# Starts NinjaTrader with the Wine in this folder. Keep the app inside the folder; drag it to the Dock to use it from there.
+fail() { osascript -e 'on run a' -e 'display alert "NinJaTrader_UnCorked_MacOS" message (item 1 of a)' -e 'end run' "$1" >/dev/null 2>&1; echo "$1" >&2; exit 1; }
+HERE="$(cd "$(dirname "$0")" && pwd -P)"
+ENV="$HERE/../../../../scripts/env.sh"
+[ -f "$ENV" ] || fail "This app must stay inside the ninjatrader-mac folder. Move it back to the dist folder there."
+. "$ENV"
+WINE="$ROOT/wine/bin/wine"
+[ -x "$WINE" ] || fail "Wine is missing. Open Terminal and run: $ROOT/setup.sh"
+EXE="$WINEPREFIX/drive_c/Program Files/NinjaTrader 8/bin/NinjaTrader.exe"
+[ -f "$EXE" ] || fail "NinjaTrader is not installed yet. Open Terminal and run: $ROOT/setup.sh"
+mkdir -p "$ROOT/logs"
+"$ROOT/scripts/move-together.sh" > "$ROOT/logs/move-together.log" 2>&1 &
+cd "$(dirname "$EXE")" && exec "$WINE" "$EXE" "$@" >> "$ROOT/logs/run.log" 2>&1

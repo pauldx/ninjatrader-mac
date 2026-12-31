@@ -1,0 +1,587 @@
+Date: Wed, 30 Dec 2026 16:19:30 -0500
+Subject: [PATCH] wined3d: Reduce the cost of drawing on macOS OpenGL.
+
+macOS has no ARB_buffer_storage, so every discard map waited for the command
+stream thread. Hand out fresh memory and upload it on unmap instead. Also send
+only the changed state when device context states are swapped, and skip
+redundant OpenGL calls.
+
+---
+ dlls/wined3d/context_gl.c |  68 ++++++++++++++++++++---
+ dlls/wined3d/cs.c         |  41 ++++++++++++--
+ dlls/wined3d/device.c     | 135 +++++++++++++++++++++++++++++++++++++---------
+ dlls/wined3d/ffp_gl.c     |  17 ++++--
+ dlls/wined3d/sampler.c    |   4 +-
+ dlls/wined3d/swapchain.c  |   2 +
+ dlls/wined3d/texture_gl.c |  15 ++++--
+ dlls/wined3d/view.c       |   2 +-
+ dlls/wined3d/wined3d_gl.h |  20 ++++++-
+ 9 files changed, 258 insertions(+), 46 deletions(-)
+
+diff --git a/dlls/wined3d/context_gl.c b/dlls/wined3d/context_gl.c
+index c4203567155..0525b384b49 100644
+--- a/dlls/wined3d/context_gl.c
++++ b/dlls/wined3d/context_gl.c
+@@ -1350,6 +1350,8 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
+ 
+     if (context_gl->valid)
+     {
++        wined3d_context_gl_flush_retired_textures(context_gl);
++
+         /* If we're here because we're switching away from a previously
+          * destroyed context, acquiring a context in order to submit a fence
+          * is problematic. In particular, we'd end up back here again in the
+@@ -1736,7 +1738,7 @@ static int context_choose_pixel_format(const struct wined3d_device *device, HDC
+ }
+ 
+ /* Context activation is done by the caller. */
+-void wined3d_context_gl_bind_dummy_textures(const struct wined3d_context_gl *context_gl)
++void wined3d_context_gl_bind_dummy_textures(struct wined3d_context_gl *context_gl)
+ {
+     const struct wined3d_dummy_textures *textures = &wined3d_device_gl(context_gl->c.device)->dummy_textures;
+     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+@@ -1744,7 +1746,7 @@ void wined3d_context_gl_bind_dummy_textures(const struct wined3d_context_gl *con
+ 
+     for (i = 0; i < gl_info->limits.combined_samplers; ++i)
+     {
+-        GL_EXTCALL(glActiveTexture(GL_TEXTURE0 + i));
++        wined3d_context_gl_active_texture(context_gl, gl_info, i);
+ 
+         gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_1D, textures->tex_1d);
+         gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_2D, textures->tex_2d);
+@@ -2444,11 +2446,52 @@ static void wined3d_context_gl_apply_draw_buffers(struct wined3d_context_gl *con
+ void wined3d_context_gl_active_texture(struct wined3d_context_gl *context_gl,
+         const struct wined3d_gl_info *gl_info, unsigned int unit)
+ {
++    if (context_gl->active_texture == unit)
++        return;
++
+     GL_EXTCALL(glActiveTexture(GL_TEXTURE0 + unit));
+     checkGLcall("glActiveTexture");
+     context_gl->active_texture = unit;
+ }
+ 
++void wined3d_context_gl_unbind_sampler(struct wined3d_context_gl *context_gl, unsigned int unit)
++{
++    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
++
++    if (unit < WINED3D_MAX_COMBINED_SAMPLERS)
++    {
++        if (!wined3d_bitmap_is_set(context_gl->sampler_unit_map, unit))
++            return;
++        wined3d_bitmap_clear(context_gl->sampler_unit_map, unit);
++    }
++    GL_EXTCALL(glBindSampler(unit, 0));
++    checkGLcall("unbind sampler");
++}
++
++/* Context activation is done by the caller. */
++void wined3d_context_gl_flush_retired_textures(struct wined3d_context_gl *context_gl)
++{
++    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
++
++    if (!context_gl->retired_texture_count)
++        return;
++
++    gl_info->gl_ops.gl.p_glDeleteTextures(context_gl->retired_texture_count, context_gl->retired_textures);
++    checkGLcall("delete retired textures");
++    context_gl->retired_texture_count = 0;
++}
++
++/* Deleting a texture that is used by pending draws makes some drivers submit
++ * those draws first, in particular on macOS. Applications that create a texture
++ * for each draw would cause a submission per draw, so delete small textures in
++ * batches. Context activation is done by the caller. */
++void wined3d_context_gl_retire_texture(struct wined3d_context_gl *context_gl, GLuint name)
++{
++    if (context_gl->retired_texture_count == ARRAY_SIZE(context_gl->retired_textures))
++        wined3d_context_gl_flush_retired_textures(context_gl);
++    context_gl->retired_textures[context_gl->retired_texture_count++] = name;
++}
++
+ void wined3d_context_gl_bind_bo(struct wined3d_context_gl *context_gl, GLenum binding, GLuint name)
+ {
+     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+@@ -3028,7 +3071,20 @@ void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
+     }
+     else if (dst_bo && !src_bo)
+     {
+-        if ((map_flags & WINED3D_MAP_DISCARD) && (dst_bo->flags & GL_MAP_WRITE_BIT))
++        if ((map_flags & WINED3D_MAP_DISCARD) && !gl_info->supported[ARB_BUFFER_STORAGE]
++                && !dst_bo->memory && !dst_bo->b.map_ptr
++                && (dst_bo->binding == GL_UNIFORM_BUFFER || dst_bo->binding == GL_ARRAY_BUFFER)
++                && range_count == 1 && !dst->addr && !ranges->offset && ranges->size == dst_bo->size)
++        {
++            /* Respecify the whole buffer, and leave the renaming to the driver.
++             * That takes far fewer GL calls than creating and mapping a new BO. */
++            wined3d_context_gl_bind_bo(context_gl, dst_bo->binding, dst_bo->id);
++            GL_EXTCALL(glBufferData(dst_bo->binding, dst_bo->size, src->addr, dst_bo->usage));
++            checkGLcall("buffer upload");
++
++            wined3d_context_gl_reference_bo(context_gl, dst_bo);
++        }
++        else if ((map_flags & WINED3D_MAP_DISCARD) && (dst_bo->flags & GL_MAP_WRITE_BIT))
+         {
+             dst_ptr = wined3d_context_gl_map_bo_address(context_gl, dst, dst_bo->size, map_flags);
+             memcpy(dst_ptr, src->addr, dst_bo->size);
+@@ -3142,7 +3198,7 @@ void wined3d_context_gl_apply_blit_state(struct wined3d_context_gl *context_gl,
+     context->last_was_blit = TRUE;
+ 
+     if (gl_info->supported[ARB_SAMPLER_OBJECTS])
+-        GL_EXTCALL(glBindSampler(0, 0));
++        wined3d_context_gl_unbind_sampler(context_gl, 0);
+     wined3d_context_gl_active_texture(context_gl, gl_info, 0);
+ 
+     context_invalidate_compute_state(context, STATE_COMPUTE_SHADER_RESOURCE_BINDING);
+@@ -3731,7 +3787,7 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
+                     wined3d_context_gl_active_texture(context_gl, gl_info, bind_idx);
+                     wined3d_context_gl_bind_texture(context_gl, GL_NONE, 0);
+                     if (gl_info->supported[ARB_SAMPLER_OBJECTS])
+-                        GL_EXTCALL(glBindSampler(bind_idx, 0));
++                        wined3d_context_gl_unbind_sampler(context_gl, bind_idx);
+                 }
+             }
+         }
+@@ -3770,7 +3826,7 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
+             wined3d_context_gl_active_texture(context_gl, gl_info, bind_idx);
+             wined3d_context_gl_bind_texture(context_gl, GL_NONE, 0);
+             if (gl_info->supported[ARB_SAMPLER_OBJECTS])
+-                GL_EXTCALL(glBindSampler(bind_idx, 0));
++                wined3d_context_gl_unbind_sampler(context_gl, bind_idx);
+         }
+     }
+ }
+diff --git a/dlls/wined3d/cs.c b/dlls/wined3d/cs.c
+index 6782288db4c..f2f0e05665e 100644
+--- a/dlls/wined3d/cs.c
++++ b/dlls/wined3d/cs.c
+@@ -2867,7 +2867,7 @@ static void wined3d_cs_exec_update_sub_resource(struct wined3d_cs *cs, const voi
+         if (op->bo.addr.buffer_object)
+             FIXME("Free BO address %s.\n", debug_const_bo_address(&op->bo.addr));
+         else
+-            free((void *)op->bo.addr.addr);
++            _aligned_free((void *)op->bo.addr.addr);
+     }
+ }
+ 
+@@ -3258,11 +3258,24 @@ static bool wined3d_cs_map_upload_bo(struct wined3d_device_context *context, str
+ {
+     struct wined3d_client_resource *client = &resource->client;
+     const struct wined3d_format *format = resource->format;
++    struct wined3d_device *device = context->device;
++    bool heap_discard;
+     size_t size;
+ 
+-    if (flags & (WINED3D_MAP_DISCARD | WINED3D_MAP_NOOVERWRITE))
++    /* Without persistent maps we can't hand out a mapped BO, and mapping through
++     * the CS would stall on every discard. The old contents are not needed, so
++     * give the application heap memory instead, and upload it after the unmap.
++     * Later NOOVERWRITE maps find no valid client address, and go through the CS. */
++    heap_discard = (flags & WINED3D_MAP_DISCARD) && resource->type == WINED3D_RTYPE_BUFFER
++            && !resource->pin_sysmem && !device->adapter->d3d_info.persistent_map
++            && !box->left && box->right == resource->size;
++
++    if (heap_discard)
++    {
++        invalidate_client_address(resource);
++    }
++    else if (flags & (WINED3D_MAP_DISCARD | WINED3D_MAP_NOOVERWRITE))
+     {
+-        struct wined3d_device *device = context->device;
+         struct wined3d_bo_address addr;
+         struct wined3d_bo *bo;
+         uint8_t *map_ptr;
+@@ -3345,7 +3358,7 @@ static bool wined3d_cs_map_upload_bo(struct wined3d_device_context *context, str
+ 
+     get_map_pitch(format, box, map_desc, &size);
+ 
+-    if (!(map_desc->data = malloc(size)))
++    if (!(map_desc->data = _aligned_malloc(size, RESOURCE_ALIGNMENT)))
+     {
+         WARN_(d3d_perf)("Failed to allocate a heap memory buffer.\n");
+         return false;
+@@ -3728,6 +3741,26 @@ void CDECL wined3d_device_context_flush_mapped_buffer(struct wined3d_device_cont
+     if (wined3d_bo_address_is_null(&client->mapped_upload.addr))
+         return;
+ 
++    if (client->mapped_upload.flags & UPLOAD_BO_FREE_ON_UNMAP)
++    {
++        size_t size = client->mapped_box.right - client->mapped_box.left;
++        struct upload_bo bo = client->mapped_upload;
++        void *data;
++
++        /* The application is still writing to the mapped memory, and the CS
++         * thread frees what it uploads, so upload a copy. */
++        if (!(data = _aligned_malloc(size, RESOURCE_ALIGNMENT)))
++        {
++            ERR("Failed to allocate memory.\n");
++            return;
++        }
++        memcpy(data, client->mapped_upload.addr.addr, size);
++        bo.addr.addr = data;
++        wined3d_device_context_upload_bo(context, &buffer->resource, 0,
++                &client->mapped_box, &bo, buffer->resource.size, buffer->resource.size);
++        return;
++    }
++
+     if (client->mapped_upload.flags & UPLOAD_BO_UPLOAD_ON_UNMAP)
+         wined3d_device_context_upload_bo(context, &buffer->resource, 0,
+                 &client->mapped_box, &client->mapped_upload, buffer->resource.size, buffer->resource.size);
+diff --git a/dlls/wined3d/device.c b/dlls/wined3d/device.c
+index 406853d6ee5..c3f67e3cf91 100644
+--- a/dlls/wined3d/device.c
++++ b/dlls/wined3d/device.c
+@@ -1935,50 +1935,137 @@ void CDECL wined3d_device_context_reset_state(struct wined3d_device_context *con
+     wined3d_device_context_unlock(context);
+ }
+ 
++/* Find the smallest range that contains all differing elements. */
++static bool find_changed_range(const void *a, const void *b, size_t element_size,
++        unsigned int count, unsigned int *start, unsigned int *changed_count)
++{
++    const uint8_t *x = a, *y = b;
++    unsigned int first, last;
++
++    for (first = 0; first < count; ++first)
++    {
++        if (memcmp(x + first * element_size, y + first * element_size, element_size))
++            break;
++    }
++    if (first == count)
++        return false;
++
++    for (last = count - 1; last > first; --last)
++    {
++        if (memcmp(x + last * element_size, y + last * element_size, element_size))
++            break;
++    }
++
++    *start = first;
++    *changed_count = last - first + 1;
++    return true;
++}
++
+ void CDECL wined3d_device_context_set_state(struct wined3d_device_context *context, struct wined3d_state *state)
+ {
+-    unsigned int i;
++    const struct wined3d_state *prev;
++    unsigned int i, start, count;
++    bool full;
+ 
+     TRACE("context %p, state %p.\n", context, state);
+ 
+     wined3d_device_context_lock(context);
++
++    /* The CS state matches the current state of the context, so when switching
++     * between states only the differences need to be sent. d2d1 switches twice
++     * for each draw. Setting the current state again is used to restore the CS
++     * state after it was changed by a command list, and sends everything. */
++    prev = context->state;
++    full = !prev || prev == state;
+     context->state = state;
+-    wined3d_device_context_emit_set_feature_level(context, state->feature_level);
+ 
+-    wined3d_device_context_emit_set_rendertarget_views(context, 0,
+-            ARRAY_SIZE(state->fb.render_targets), state->fb.render_targets);
++    if (full || prev->feature_level != state->feature_level)
++        wined3d_device_context_emit_set_feature_level(context, state->feature_level);
++
++    if (full)
++        wined3d_device_context_emit_set_rendertarget_views(context, 0,
++                ARRAY_SIZE(state->fb.render_targets), state->fb.render_targets);
++    else if (find_changed_range(prev->fb.render_targets, state->fb.render_targets,
++            sizeof(*state->fb.render_targets), ARRAY_SIZE(state->fb.render_targets), &start, &count))
++        wined3d_device_context_emit_set_rendertarget_views(context, start, count, &state->fb.render_targets[start]);
+ 
+-    wined3d_device_context_emit_set_depth_stencil_view(context, state->fb.depth_stencil);
+-    wined3d_device_context_emit_set_vertex_declaration(context, state->vertex_declaration);
++    if (full || prev->fb.depth_stencil != state->fb.depth_stencil)
++        wined3d_device_context_emit_set_depth_stencil_view(context, state->fb.depth_stencil);
++    if (full || prev->vertex_declaration != state->vertex_declaration)
++        wined3d_device_context_emit_set_vertex_declaration(context, state->vertex_declaration);
+ 
+-    wined3d_device_context_emit_set_stream_outputs(context, state->stream_output);
++    if (full || find_changed_range(prev->stream_output, state->stream_output,
++            sizeof(*state->stream_output), ARRAY_SIZE(state->stream_output), &start, &count))
++        wined3d_device_context_emit_set_stream_outputs(context, state->stream_output);
+ 
+-    wined3d_device_context_emit_set_stream_sources(context, 0, WINED3D_MAX_STREAMS, state->streams);
++    if (full)
++        wined3d_device_context_emit_set_stream_sources(context, 0, WINED3D_MAX_STREAMS, state->streams);
++    else if (find_changed_range(prev->streams, state->streams,
++            sizeof(*state->streams), WINED3D_MAX_STREAMS, &start, &count))
++        wined3d_device_context_emit_set_stream_sources(context, start, count, &state->streams[start]);
+ 
+-    wined3d_device_context_emit_set_index_buffer(context, state->index_buffer,
+-            state->index_format, state->index_offset);
++    if (full || prev->index_buffer != state->index_buffer || prev->index_format != state->index_format
++            || prev->index_offset != state->index_offset)
++        wined3d_device_context_emit_set_index_buffer(context, state->index_buffer,
++                state->index_format, state->index_offset);
+ 
+-    wined3d_device_context_emit_set_predication(context, state->predicate, state->predicate_value);
++    if (full || prev->predicate != state->predicate || prev->predicate_value != state->predicate_value)
++        wined3d_device_context_emit_set_predication(context, state->predicate, state->predicate_value);
+ 
+     for (i = 0; i < WINED3D_SHADER_TYPE_COUNT; ++i)
+     {
+-        wined3d_device_context_emit_set_shader(context, i, state->shader[i]);
+-        wined3d_device_context_emit_set_constant_buffers(context, i, 0, MAX_CONSTANT_BUFFERS, state->cb[i]);
+-        wined3d_device_context_emit_set_samplers(context, i, 0, MAX_SAMPLER_OBJECTS, state->sampler[i]);
+-        wined3d_device_context_emit_set_shader_resource_views(context, i, 0,
+-                MAX_SHADER_RESOURCE_VIEWS, state->shader_resource_view[i]);
++        if (full || prev->shader[i] != state->shader[i])
++            wined3d_device_context_emit_set_shader(context, i, state->shader[i]);
++
++        if (full)
++            wined3d_device_context_emit_set_constant_buffers(context, i, 0, MAX_CONSTANT_BUFFERS, state->cb[i]);
++        else if (find_changed_range(prev->cb[i], state->cb[i],
++                sizeof(*state->cb[i]), MAX_CONSTANT_BUFFERS, &start, &count))
++            wined3d_device_context_emit_set_constant_buffers(context, i, start, count, &state->cb[i][start]);
++
++        if (full)
++            wined3d_device_context_emit_set_samplers(context, i, 0, MAX_SAMPLER_OBJECTS, state->sampler[i]);
++        else if (find_changed_range(prev->sampler[i], state->sampler[i],
++                sizeof(*state->sampler[i]), MAX_SAMPLER_OBJECTS, &start, &count))
++            wined3d_device_context_emit_set_samplers(context, i, start, count, &state->sampler[i][start]);
++
++        if (full)
++            wined3d_device_context_emit_set_shader_resource_views(context, i, 0,
++                    MAX_SHADER_RESOURCE_VIEWS, state->shader_resource_view[i]);
++        else if (find_changed_range(prev->shader_resource_view[i], state->shader_resource_view[i],
++                sizeof(*state->shader_resource_view[i]), MAX_SHADER_RESOURCE_VIEWS, &start, &count))
++            wined3d_device_context_emit_set_shader_resource_views(context, i,
++                    start, count, &state->shader_resource_view[i][start]);
+     }
+ 
+     for (i = 0; i < WINED3D_PIPELINE_COUNT; ++i)
+-        wined3d_device_context_emit_set_unordered_access_views(context, i, 0, MAX_UNORDERED_ACCESS_VIEWS,
+-                state->unordered_access_view[i], NULL);
+-
+-    wined3d_device_context_emit_set_viewports(context, state->viewport_count, state->viewports);
+-    wined3d_device_context_emit_set_scissor_rects(context, state->scissor_rect_count, state->scissor_rects);
++    {
++        if (full)
++            wined3d_device_context_emit_set_unordered_access_views(context, i, 0, MAX_UNORDERED_ACCESS_VIEWS,
++                    state->unordered_access_view[i], NULL);
++        else if (find_changed_range(prev->unordered_access_view[i], state->unordered_access_view[i],
++                sizeof(*state->unordered_access_view[i]), MAX_UNORDERED_ACCESS_VIEWS, &start, &count))
++            wined3d_device_context_emit_set_unordered_access_views(context, i, start, count,
++                    &state->unordered_access_view[i][start], NULL);
++    }
++
++    if (full || prev->viewport_count != state->viewport_count
++            || memcmp(prev->viewports, state->viewports, state->viewport_count * sizeof(*state->viewports)))
++        wined3d_device_context_emit_set_viewports(context, state->viewport_count, state->viewports);
++    if (full || prev->scissor_rect_count != state->scissor_rect_count
++            || memcmp(prev->scissor_rects, state->scissor_rects,
++            state->scissor_rect_count * sizeof(*state->scissor_rects)))
++        wined3d_device_context_emit_set_scissor_rects(context, state->scissor_rect_count, state->scissor_rects);
++
++    if (full || prev->blend_state != state->blend_state || prev->sample_mask != state->sample_mask
++            || memcmp(&prev->blend_factor, &state->blend_factor, sizeof(state->blend_factor)))
++        wined3d_device_context_emit_set_blend_state(context, state->blend_state,
++                &state->blend_factor, state->sample_mask);
++    if (full || prev->depth_stencil_state != state->depth_stencil_state || prev->stencil_ref != state->stencil_ref)
++        wined3d_device_context_emit_set_depth_stencil_state(context, state->depth_stencil_state, state->stencil_ref);
++    if (full || prev->rasterizer_state != state->rasterizer_state)
++        wined3d_device_context_emit_set_rasterizer_state(context, state->rasterizer_state);
+ 
+-    wined3d_device_context_emit_set_blend_state(context, state->blend_state, &state->blend_factor, state->sample_mask);
+-    wined3d_device_context_emit_set_depth_stencil_state(context, state->depth_stencil_state, state->stencil_ref);
+-    wined3d_device_context_emit_set_rasterizer_state(context, state->rasterizer_state);
+     wined3d_device_context_unlock(context);
+ }
+ 
+diff --git a/dlls/wined3d/ffp_gl.c b/dlls/wined3d/ffp_gl.c
+index bb5559a29dd..6a869903522 100644
+--- a/dlls/wined3d/ffp_gl.c
++++ b/dlls/wined3d/ffp_gl.c
+@@ -1254,7 +1254,8 @@ void state_srgbwrite(struct wined3d_context *context, const struct wined3d_state
+ 
+ static void state_cb(struct wined3d_context *context, const struct wined3d_state *state, DWORD state_id)
+ {
+-    const struct wined3d_gl_info *gl_info = wined3d_context_gl(context)->gl_info;
++    struct wined3d_context_gl *context_gl = wined3d_context_gl(context);
++    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+     enum wined3d_shader_type shader_type;
+     struct wined3d_buffer *buffer;
+     unsigned int i, base, count;
+@@ -1278,10 +1279,15 @@ static void state_cb(struct wined3d_context *context, const struct wined3d_state
+ 
+         if (!buffer_state->buffer)
+         {
+-            GL_EXTCALL(glBindBufferBase(GL_UNIFORM_BUFFER, base + i, 0));
++            if (wined3d_bitmap_is_set(context_gl->uniform_buffer_map, base + i))
++            {
++                GL_EXTCALL(glBindBufferBase(GL_UNIFORM_BUFFER, base + i, 0));
++                wined3d_bitmap_clear(context_gl->uniform_buffer_map, base + i);
++            }
+             continue;
+         }
+ 
++        wined3d_bitmap_set(context_gl->uniform_buffer_map, base + i);
+         buffer = buffer_state->buffer;
+         bo_gl = wined3d_bo_gl(buffer->buffer_object);
+         GL_EXTCALL(glBindBufferRange(GL_UNIFORM_BUFFER, base + i,
+@@ -1350,10 +1356,15 @@ static void state_so(struct wined3d_context *context, const struct wined3d_state
+     {
+         if (!state->stream_output[i].buffer)
+         {
+-            GL_EXTCALL(glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, i, 0));
++            if (context_gl->stream_output_map & (1u << i))
++            {
++                GL_EXTCALL(glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, i, 0));
++                context_gl->stream_output_map &= ~(1u << i);
++            }
+             continue;
+         }
+ 
++        context_gl->stream_output_map |= 1u << i;
+         buffer = state->stream_output[i].buffer;
+         offset = state->stream_output[i].offset;
+         bo_gl = wined3d_bo_gl(buffer->buffer_object);
+diff --git a/dlls/wined3d/sampler.c b/dlls/wined3d/sampler.c
+index 066e92ccd89..ef78e851ee7 100644
+--- a/dlls/wined3d/sampler.c
++++ b/dlls/wined3d/sampler.c
+@@ -357,12 +357,14 @@ static void texture_gl_apply_base_level(struct wined3d_texture_gl *texture_gl,
+ 
+ /* This function relies on the correct texture being bound and loaded. */
+ void wined3d_sampler_gl_bind(struct wined3d_sampler_gl *sampler_gl, unsigned int unit,
+-        struct wined3d_texture_gl *texture_gl, const struct wined3d_context_gl *context_gl)
++        struct wined3d_texture_gl *texture_gl, struct wined3d_context_gl *context_gl)
+ {
+     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+ 
+     if (gl_info->supported[ARB_SAMPLER_OBJECTS])
+     {
++        if (unit < WINED3D_MAX_COMBINED_SAMPLERS)
++            wined3d_bitmap_set(context_gl->sampler_unit_map, unit);
+         GL_EXTCALL(glBindSampler(unit, sampler_gl->name));
+         checkGLcall("bind sampler");
+     }
+diff --git a/dlls/wined3d/swapchain.c b/dlls/wined3d/swapchain.c
+index 4159a1d91be..f0976161ab1 100644
+--- a/dlls/wined3d/swapchain.c
++++ b/dlls/wined3d/swapchain.c
+@@ -680,6 +680,8 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
+         gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
+     }
+ 
++    wined3d_context_gl_flush_retired_textures(context_gl);
++
+     if (context->d3d_info->fences)
+         wined3d_context_gl_submit_command_fence(context_gl);
+ 
+diff --git a/dlls/wined3d/texture_gl.c b/dlls/wined3d/texture_gl.c
+index fbe4e036fe2..45f46daf36e 100644
+--- a/dlls/wined3d/texture_gl.c
++++ b/dlls/wined3d/texture_gl.c
+@@ -1268,11 +1268,16 @@ void texture2d_get_blt_info(const struct wined3d_texture_gl *texture_gl,
+     }
+ }
+ 
+-static void gltexture_delete(struct wined3d_device *device, const struct wined3d_gl_info *gl_info,
++static void gltexture_delete(struct wined3d_texture_gl *texture_gl, struct wined3d_context_gl *context_gl,
+         struct gl_texture *tex)
+ {
+-    context_gl_resource_released(device, tex->name, FALSE);
+-    gl_info->gl_ops.gl.p_glDeleteTextures(1, &tex->name);
++    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
++
++    context_gl_resource_released(texture_gl->t.resource.device, tex->name, FALSE);
++    if (texture_gl->t.resource.size <= WINED3D_MAX_RETIRED_TEXTURE_SIZE)
++        wined3d_context_gl_retire_texture(context_gl, tex->name);
++    else
++        gl_info->gl_ops.gl.p_glDeleteTextures(1, &tex->name);
+     tex->name = 0;
+ }
+ 
+@@ -2587,12 +2592,12 @@ static void wined3d_texture_gl_unload_location(struct wined3d_texture *texture,
+ 
+         case WINED3D_LOCATION_TEXTURE_RGB:
+             if (texture_gl->texture_rgb.name)
+-                gltexture_delete(texture_gl->t.resource.device, context_gl->gl_info, &texture_gl->texture_rgb);
++                gltexture_delete(texture_gl, context_gl, &texture_gl->texture_rgb);
+             break;
+ 
+         case WINED3D_LOCATION_TEXTURE_SRGB:
+             if (texture_gl->texture_srgb.name)
+-                gltexture_delete(texture_gl->t.resource.device, context_gl->gl_info, &texture_gl->texture_srgb);
++                gltexture_delete(texture_gl, context_gl, &texture_gl->texture_srgb);
+             break;
+ 
+         case WINED3D_LOCATION_RB_MULTISAMPLE:
+diff --git a/dlls/wined3d/view.c b/dlls/wined3d/view.c
+index 233ea66a49c..653f54cf428 100644
+--- a/dlls/wined3d/view.c
++++ b/dlls/wined3d/view.c
+@@ -1473,7 +1473,7 @@ void wined3d_shader_resource_view_gl_generate_mipmap(struct wined3d_shader_resou
+     }
+ 
+     if (gl_info->supported[ARB_SAMPLER_OBJECTS])
+-        GL_EXTCALL(glBindSampler(context_gl->active_texture, 0));
++        wined3d_context_gl_unbind_sampler(context_gl, context_gl->active_texture);
+     gl_tex = wined3d_texture_gl_get_gl_texture(texture_gl, srgb);
+     if (context_gl->c.d3d_info->wined3d_creation_flags & WINED3D_SRGB_READ_WRITE_CONTROL
+             && gl_info->supported[EXT_TEXTURE_SRGB_DECODE])
+diff --git a/dlls/wined3d/wined3d_gl.h b/dlls/wined3d/wined3d_gl.h
+index 46c41f9eeff..6245c713392 100644
+--- a/dlls/wined3d/wined3d_gl.h
++++ b/dlls/wined3d/wined3d_gl.h
+@@ -616,6 +616,9 @@ struct fbo_entry
+     } key;
+ };
+ 
++#define WINED3D_MAX_RETIRED_TEXTURES 64
++#define WINED3D_MAX_RETIRED_TEXTURE_SIZE 0x10000
++
+ struct wined3d_context_gl
+ {
+     struct wined3d_context c;
+@@ -691,6 +694,16 @@ struct wined3d_context_gl
+ 
+     GLuint blit_vbo;
+ 
++    /* Indexed buffer bindings that may be non-zero in the GL context. */
++    uint32_t uniform_buffer_map[WINED3D_BITMAP_SIZE(WINED3D_SHADER_TYPE_COUNT * MAX_CONSTANT_BUFFERS)];
++    uint32_t stream_output_map;
++    /* Texture units that may have a non-zero sampler object bound. */
++    uint32_t sampler_unit_map[WINED3D_BITMAP_SIZE(WINED3D_MAX_COMBINED_SAMPLERS)];
++
++    /* Small textures that are waiting to be deleted. */
++    GLuint retired_textures[WINED3D_MAX_RETIRED_TEXTURES];
++    unsigned int retired_texture_count;
++
+     unsigned int tex_unit_map[WINED3D_MAX_COMBINED_SAMPLERS];
+     unsigned int rev_tex_unit_map[MAX_GL_FRAGMENT_SAMPLERS + WINED3D_MAX_VERTEX_SAMPLERS];
+ 
+@@ -729,6 +742,9 @@ struct wined3d_context *wined3d_context_gl_acquire(const struct wined3d_device *
+         struct wined3d_texture *texture, unsigned int sub_resource_idx);
+ void wined3d_context_gl_active_texture(struct wined3d_context_gl *context_gl,
+         const struct wined3d_gl_info *gl_info, unsigned int unit);
++void wined3d_context_gl_flush_retired_textures(struct wined3d_context_gl *context_gl);
++void wined3d_context_gl_retire_texture(struct wined3d_context_gl *context_gl, GLuint name);
++void wined3d_context_gl_unbind_sampler(struct wined3d_context_gl *context_gl, unsigned int unit);
+ void wined3d_context_gl_alloc_fence(struct wined3d_context_gl *context_gl, struct wined3d_fence *fence);
+ void wined3d_context_gl_alloc_occlusion_query(struct wined3d_context_gl *context_gl,
+         struct wined3d_occlusion_query *query);
+@@ -747,7 +763,7 @@ void wined3d_context_gl_apply_fbo_state_explicit(struct wined3d_context_gl *cont
+         struct wined3d_resource *rt, unsigned int rt_sub_resource_idx,
+         struct wined3d_resource *ds, unsigned int ds_sub_resource_idx, uint32_t location);
+ void wined3d_context_gl_bind_bo(struct wined3d_context_gl *context_gl, GLenum binding, GLuint name);
+-void wined3d_context_gl_bind_dummy_textures(const struct wined3d_context_gl *context_gl);
++void wined3d_context_gl_bind_dummy_textures(struct wined3d_context_gl *context_gl);
+ void wined3d_context_gl_bind_texture(struct wined3d_context_gl *context_gl, GLenum target, GLuint name);
+ void wined3d_context_gl_check_fbo_status(const struct wined3d_context_gl *context_gl, GLenum target);
+ void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
+@@ -1055,7 +1071,7 @@ static inline struct wined3d_sampler_gl *wined3d_sampler_gl(struct wined3d_sampl
+ }
+ 
+ void wined3d_sampler_gl_bind(struct wined3d_sampler_gl *sampler_gl, unsigned int unit,
+-        struct wined3d_texture_gl *texture_gl, const struct wined3d_context_gl *context_gl);
++        struct wined3d_texture_gl *texture_gl, struct wined3d_context_gl *context_gl);
+ void wined3d_sampler_gl_init(struct wined3d_sampler_gl *sampler_gl, struct wined3d_device *device,
+         const struct wined3d_sampler_desc *desc, void *parent, const struct wined3d_parent_ops *parent_ops);
+ 

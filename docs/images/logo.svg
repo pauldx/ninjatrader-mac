@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" role="img" aria-label="UnCorked: a ninja with a popping cork and price candles in a desktop window">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2b1330"/><stop offset="1" stop-color="#14161f"/></linearGradient>
+    <linearGradient id="wine" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#e0315f"/><stop offset="1" stop-color="#8e1540"/></linearGradient>
+    <clipPath id="head"><circle cx="200" cy="205" r="92"/></clipPath>
+  </defs>
+  <rect width="1200" height="360" rx="36" fill="url(#bg)"/>
+  <!-- desktop window -->
+  <rect x="50" y="40" width="300" height="280" rx="26" fill="#1d2130" stroke="#3b4259" stroke-width="3"/>
+  <circle cx="80" cy="68" r="8" fill="#ff5f57"/><circle cx="106" cy="68" r="8" fill="#febc2e"/><circle cx="132" cy="68" r="8" fill="#28c840"/>
+  <!-- headband knot, head, face, band, eyes -->
+  <path d="M284 172 L334 146 L322 178 L340 204 L286 190 Z" fill="url(#wine)"/>
+  <circle cx="200" cy="205" r="92" fill="#0b0d14" stroke="#4a526d" stroke-width="3"/>
+  <g clip-path="url(#head)"><rect x="100" y="188" width="200" height="50" fill="#f2c9a5"/><rect x="100" y="158" width="200" height="32" fill="url(#wine)"/></g>
+  <path d="M136 202 L186 214 Q176 232 156 229 Q140 224 136 202 Z M264 202 L214 214 Q224 232 244 229 Q260 224 264 202 Z" fill="#0b0d14"/>
+  <circle cx="166" cy="218" r="4" fill="#fff"/><circle cx="234" cy="218" r="4" fill="#fff"/>
+  <!-- wordmark -->
+  <text x="400" y="178" font-family="-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif" font-size="104" font-weight="800" fill="#fff" letter-spacing="-3">UnCorked</text>
+  <text x="406" y="236" font-family="-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif" font-size="31" font-weight="500" fill="#c9cede">Futures charts, poured into macOS</text>
+  <text x="406" y="284" font-family="-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif" font-size="22" fill="#8b93ab">Unofficial community project</text>
+  <!-- rising candles -->
+  <g stroke-width="4" stroke-linecap="round">
+    <g stroke="#2fd47a" fill="#2fd47a"><path d="M970 208V292M1050 160V258M1130 128V218"/><rect x="959" y="226" width="22" height="48" rx="3"/><rect x="1039" y="180" width="22" height="58" rx="3"/><rect x="1119" y="146" width="22" height="54" rx="3"/></g>
+    <g stroke="#ff4d5e" fill="#ff4d5e"><path d="M1010 196V262M1090 150V214"/><rect x="999" y="210" width="22" height="34" rx="3"/><rect x="1079" y="164" width="22" height="32" rx="3"/></g>
+  </g>
+  <!-- popping cork -->
+  <g transform="translate(1085 74) rotate(28)"><rect x="-17" y="-26" width="34" height="44" rx="6" fill="#d9a066"/><rect x="-22" y="-36" width="44" height="18" rx="8" fill="#e8b980"/><circle cx="-6" cy="-4" r="2.5" fill="#a87442"/><circle cx="7" cy="6" r="2.5" fill="#a87442"/></g>
+  <g fill="#e0315f"><circle cx="1040" cy="106" r="7"/><circle cx="1018" cy="78" r="5"/><circle cx="1056" cy="128" r="4"/><circle cx="1024" cy="130" r="4"/></g>
+</svg>

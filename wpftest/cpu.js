@@ -1,0 +1,1 @@
+try{var s=GetObject("winmgmts:\\\\.\\root\\cimv2"),e=new Enumerator(s.ExecQuery("SELECT * FROM Win32_Processor"));for(;!e.atEnd();e.moveNext()){var p=e.item();WScript.Echo("Name="+p.Name+" IdPresent="+(p.ProcessorId!=null));}}catch(x){WScript.Echo("WMI FAIL "+x.message);}
