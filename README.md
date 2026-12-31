@@ -117,6 +117,7 @@ Do not use the built-in **Simulation** connection. It shows `Simulation: (Logon 
 
 - **Check the Account field before any order.** `Sim101` is the local practice account. Live accounts have not been tested with this setup.
 - **Move:** drag any title bar and all NinjaTrader windows move together. Hold Shift to move only one.
+- **Line up:** run `scripts/arrange.sh`. The Control Center goes on top, the charts side by side below it, without overlap.
 - **Zoom a chart with the mouse wheel:** click the chart, press `Ctrl`+`T`, and set **Scroll wheel function** to **Adjust horizontal scale**.
 - **Restart:** run `scripts/relaunch.sh`. It closes NinjaTrader the normal way and opens it again.
 
@@ -196,7 +197,7 @@ It builds on Wine, FreeType, GnuTLS, MoltenVK, winetricks and .NET Framework 4.8
 | `setup.sh` | Sets everything up |
 | `dist/` | `NinJaTrader_UnCorked_MacOS.app`, the app you open |
 | `docs/images/` | Screenshots for this page |
-| `scripts/` | `build-wine.sh`, `package.sh`, `relaunch.sh`, `move-together.sh` (moves the windows as one), `wine` (runs any Windows program in the same environment) |
+| `scripts/` | `build-wine.sh`, `package.sh`, `relaunch.sh`, `move-together.sh` (moves the windows as one), `arrange.sh` (lines them up), `wine` (runs any Windows program in the same environment) |
 | `wine-patches/` | Changes to Wine |
 | `wpftest/`, `wstest/` | Source of the drawing and WebSocket tests |
 | `wine/`, `prefix-net48/`, `logs/`, `cache/`, `release/`, `build/`, `wine-src/` | Created on your Mac, never in git |

@@ -27,6 +27,7 @@ scripts/wine <program.exe> [args]      # run any Windows program in this environ
 open "dist/NinJaTrader_UnCorked_MacOS.app"  # start NinjaTrader; output goes to logs/run.log
 ```
 
+`package.sh` and `collect-sources.sh` read Wine's source from `wine-src/`, or from the clone named in `WINE_GIT`.
 `build-wine.sh` honours `WINE_REPO` (for example a local clone), `JOBS` and `MACOSX_DEPLOYMENT_TARGET`.
 There is no linter; use `bash -n` on the scripts.
 
@@ -50,6 +51,9 @@ x86_64-w64-mingw32-g++ -static -O1 -o px2.exe px2.cpp -ld2d1 -ldwrite -lole32 -l
 
 `bench.cpp` measures drawing speed: build like `px2.cpp` plus `-ld3d11`, run `bench.exe 60` (ms per frame). It opens a window on the screen.
 `px.cpp` builds like `lines.cpp`. `px` and `px2` print "got/want" colours and do not fail by exit code: compare them.
+
+Window helper (`scripts/move-together.cs`): compile it and `move.cs` in `wpftest/` with .NET's `csc.exe`, start `move-together.exe move`, then run
+`move.exe arrange` (no mouse input, "ARRANGE PASS") and `move.exe` (takes over the mouse for about a minute, "MOVE PASS").
 
 Fonts shared between threads (crash test for patch 7, about 8 s):
 
@@ -76,6 +80,7 @@ The other files in `wpftest/` are one-off probes from debugging, not a suite.
 
 - **`scripts/env.sh` is the base of everything.** It works out `ROOT` from its own location and sets `WINEPREFIX` (default `prefix-net48`) and `DYLD_FALLBACK_LIBRARY_PATH`. `setup.sh`, the other scripts and the launcher source it, so the folder can be moved. The launcher finds it four levels up from `Contents/MacOS`, so the app must stay in `dist/`. The path must not contain spaces.
 - **`DYLD_*` is stripped by macOS** whenever a system program (`/bin/bash`, `/usr/bin/perl`) starts another one. So it is set in the script that starts Wine, not by its caller. Without it, Wine cannot find FreeType or GnuTLS (no fonts, no TLS).
+- **Call `update_prefix` (in `env.sh`) before starting Wine.** After `wine.inf` changes, Wine updates the prefix at its next start, and with .NET loaded that shows a `rundll32.exe` "could not be started" dialog. The function updates without .NET first.
 - **Two ways to get Wine.** `setup.sh` unpacks `release/wine-macos-x86_64.tar.xz`, downloading it first if it is missing (`PKG_URL`, `PKG_SHA256`; skipped with `BUILD_WINE=1`), else runs `build-wine.sh`. After a new package, update both values and upload the package together with its sources file: the licences require it. `package.sh` copies FreeType, GnuTLS, MoltenVK and their dependencies into `wine/lib/external`, rewrites them to `@loader_path`, and stops if anything still refers to Homebrew. It only accepts a Wine made by `build-wine.sh`, whose configure flags switch off the optional libraries.
 - **Prefix setup order matters:** `wineboot` with `WINEDLLOVERRIDES="mscoree,mshtml="` (otherwise it stalls in a .NET prefix), .NET 4.8 through winetricks, Windows 10 mode (winetricks leaves another version set), then `DisableHWAcceleration=1` for WPF. On a Retina screen also `RetinaMode=y` with `LogPixels=192`, always together. Change them only while NinjaTrader is closed. Then stop Wine's leftover services (`WINEPREFIX=... wine/bin/wineserver -k`): they keep the old value, and windows come out half size.
 

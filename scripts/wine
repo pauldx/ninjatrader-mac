@@ -1,4 +1,5 @@
 #!/bin/bash
 # Runs the bundled Wine with the right library path and Windows folder.
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
+update_prefix || { echo "Updating the Windows folder failed, see logs/wineboot-update.log" >&2; exit 1; }
 exec "$ROOT/wine/bin/wine" "$@"

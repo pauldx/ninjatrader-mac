@@ -7,6 +7,8 @@ set -euo pipefail
 . "$ROOT/scripts/package-parts.sh"
 die() { echo "ERROR: $*" >&2; exit 1; }
 [ -x "$ROOT/wine/bin/wine" ] || die "Build Wine first: scripts/build-wine.sh"
+SRC="${WINE_GIT:-$ROOT/wine-src}"; COMMIT="$(sed -n 's/^WINE_COMMIT=//p' "$ROOT/scripts/build-wine.sh")"
+git -C "$SRC" cat-file -e "$COMMIT^{commit}" 2>/dev/null || die "Wine commit $COMMIT is not in $SRC. Set WINE_GIT to a Wine clone that has it."
 BREW="$(brew --prefix)"; NAME=wine-macos-x86_64
 OUT="$ROOT/release"; mkdir -p "$OUT"
 STAGE="$(mktemp -d "$OUT/stage.XXXXXX")"; W="$STAGE/wine"; EXT="$W/lib/external"
@@ -49,7 +51,8 @@ for f in $PARTS; do
   echo "$f $(basename "$(cd "$d" && pwd -P)")" > "$W/licenses/$f/VERSION"
 done
 mkdir -p "$W/licenses/wine"
-cp "$ROOT/wine-src/LICENSE" "$ROOT/wine-src/COPYING.LIB" "$ROOT"/wine-patches/*.patch "$W/licenses/wine/"
+for f in LICENSE COPYING.LIB; do git -C "$SRC" show "$COMMIT:$f" > "$W/licenses/wine/$f"; done
+cp "$ROOT"/wine-patches/*.patch "$W/licenses/wine/"
 grep '^WINE_COMMIT=' "$ROOT/scripts/build-wine.sh" > "$W/licenses/wine/SOURCE"
 echo "https://github.com/wine-mirror/wine at this commit, plus the patches in this folder. The source code of all parts is in wine-macos-x86_64-sources.tar, offered next to this package." >> "$W/licenses/wine/SOURCE"
 

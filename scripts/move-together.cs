@@ -19,6 +19,7 @@ static class MoveTogether
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int L, T, R, B; }
     [StructLayout(LayoutKind.Sequential)] struct Msg { public IntPtr Hwnd; public uint Id; public IntPtr W, L; public uint Time; public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] struct GuiInfo { public int Size, Flags; public IntPtr Active, Focus, Capture, Menu, MoveSize, Caret; public Rect R; }
+    [StructLayout(LayoutKind.Sequential)] struct MonitorInfo { public int Size; public Rect Full, Work; public uint Flags; }
     delegate void EventProc(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time);
     delegate bool EnumProc(IntPtr hwnd, IntPtr l);
 
@@ -39,6 +40,8 @@ static class MoveTogether
     [DllImport("user32")] static extern IntPtr DispatchMessage(ref Msg m);
     [DllImport("user32")] static extern bool SetProcessDPIAware();
     [DllImport("user32")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+    [DllImport("user32")] static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo i);
     [DllImport("user32")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
 
     static uint pid;
@@ -137,8 +140,53 @@ static class MoveTogether
         Console.WriteLine("Control Center not found");
     }
 
+    static void Place(IntPtr h, int x, int y, int w, int ht) { SetWindowPos(h, IntPtr.Zero, x, y, w, ht, MoveOnly & ~1u); }
+
+    // Used by arrange.sh: Control Center across the top of its screen, the other open windows side by side below it
+    // (in more rows from the fifth on), in their present order from left to right. Minimized and maximized ones stay as they are.
+    static int Arrange(string name)
+    {
+        SetProcessDPIAware();
+        var app = Find(name, 0);
+        if (app == null) { Console.WriteLine("NinjaTrader is not running"); return 1; }
+        pid = (uint)app.Id;
+        var center = IntPtr.Zero;
+        var rest = new List<KeyValuePair<Rect, IntPtr>>();
+        Rect r;
+        foreach (var h in TopWindows())
+        {
+            if (!GetWindowRect(h, out r) || r.R <= r.L || r.B <= r.T) continue;
+            if (IsCenter(h)) center = h; else rest.Add(new KeyValuePair<Rect, IntPtr>(r, h));
+        }
+        if (center == IntPtr.Zero) { Console.WriteLine("Control Center not found, or it is minimized or maximized"); return 1; }
+        // With several rows, top to bottom comes first, so that arranging again changes nothing.
+        rest.Sort((a, b) => rest.Count > 4 && a.Key.T != b.Key.T ? a.Key.T.CompareTo(b.Key.T) : a.Key.L.CompareTo(b.Key.L));
+        var m = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+        if (!GetMonitorInfo(MonitorFromWindow(center, 2), ref m)) { Console.WriteLine("screen size not found"); return 1; }
+        Rect a0 = m.Work;
+        int width = a0.R - a0.L, height = a0.B - a0.T;
+        Place(center, a0.L, a0.T, width, height * 28 / 100);
+        // The running helper may take this for a resize by the user and shift the others: wait until it has finished.
+        Thread.Sleep(1000);
+        GetWindowRect(center, out r);
+        int top = r.B, rows = (rest.Count + 3) / 4, done = 0;
+        for (int row = 0; row < rows; row++)
+        {
+            int n = (rest.Count - done + rows - row - 1) / (rows - row);
+            int y = top + (a0.B - top) * row / rows, y2 = top + (a0.B - top) * (row + 1) / rows;
+            for (int i = 0; i < n; i++, done++)
+            {
+                int x = a0.L + width * i / n;
+                Place(rest[done].Value, x, y, a0.L + width * (i + 1) / n - x, y2 - y);
+            }
+        }
+        Console.WriteLine("arranged " + (rest.Count + 1) + " windows");
+        return 0;
+    }
+
     static void Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--arrange") { Environment.ExitCode = Arrange(args.Length > 1 ? args[1] : "NinjaTrader"); return; }
         if (args.Length > 0 && args[0] == "--close") { Close(); return; }
         bool first;
         using (new Mutex(true, "ninjatrader-mac-move-together", out first))

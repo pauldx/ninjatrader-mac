@@ -75,9 +75,42 @@ static class MoveTest
         catch (Exception e) { Console.WriteLine("MOVE FAIL " + e.Message); return 1; }
     }
 
+    // "move.exe arrange": needs move-together.exe next to it, uses no mouse input. Ends with "ARRANGE PASS".
+    static int Arrange()
+    {
+        for (int charts = 0; charts <= 5; charts += charts == 2 ? 3 : 1)
+        {
+            var w = new IntPtr[charts + 1];
+            w[0] = Open("Control Center - Log", 300, 150, 900, 300, true);
+            for (int i = 1; i <= charts; i++) w[i] = Open("Chart - " + i, 60 + 90 * i, 200 + 20 * i, 500, 400, true);
+            Rect[] before = null;
+            for (int pass = 1; pass <= 2; pass++)       // the second time nothing may change
+            {
+                var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("move-together.exe", "--arrange move") { UseShellExecute = false });
+                p.WaitForExit(); Thread.Sleep(800);
+                var r = new Rect[w.Length];
+                bool good = p.ExitCode == 0;
+                for (int i = 0; i < w.Length; i++) { GetWindowRect(w[i], out r[i]); Console.WriteLine("  {0},{1} - {2},{3}", r[i].L, r[i].T, r[i].R, r[i].B); }
+                for (int i = 0; i < w.Length; i++)
+                {
+                    good &= r[i].L >= r[0].L && r[i].R <= r[0].R && (i == 0 || r[i].T >= r[0].B);
+                    for (int j = 0; j < i; j++) good &= r[i].L >= r[j].R || r[j].L >= r[i].R || r[i].T >= r[j].B || r[j].T >= r[i].B;
+                }
+                for (int i = 0; before != null && i < w.Length; i++) good &= r[i].Equals(before[i]);
+                before = r;
+                ok &= good;
+                Console.WriteLine("arrange {0} charts, pass {1}: {2}", charts, pass, good ? "ok" : "FAIL");
+            }
+            foreach (var h in w) SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, 0x97);
+        }
+        Console.WriteLine(ok ? "ARRANGE PASS" : "ARRANGE FAIL");
+        return ok ? 0 : 1;
+    }
+
     static int Run(string[] args)
     {
         SetProcessDPIAware();
+        if (args.Length > 0 && args[0] == "arrange") return Arrange();
         int x = args.Length > 0 ? int.Parse(args[0]) : 1960;
         foreach (bool chrome in args.Length > 1 ? new[] { args[1] == "chrome" } : new[] { false, true })
         {

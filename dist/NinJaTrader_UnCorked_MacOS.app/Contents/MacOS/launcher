@@ -10,5 +10,6 @@ WINE="$ROOT/wine/bin/wine"
 EXE="$WINEPREFIX/drive_c/Program Files/NinjaTrader 8/bin/NinjaTrader.exe"
 [ -f "$EXE" ] || fail "NinjaTrader is not installed yet. Open Terminal and run: $ROOT/setup.sh"
 mkdir -p "$ROOT/logs"
+update_prefix || fail "Updating the Windows folder failed, see logs/wineboot-update.log"
 "$ROOT/scripts/move-together.sh" > "$ROOT/logs/move-together.log" 2>&1 &
 cd "$(dirname "$EXE")" && exec "$WINE" "$EXE" "$@" >> "$ROOT/logs/run.log" 2>&1
